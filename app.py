@@ -480,43 +480,226 @@ def build_topic_rows(analysis, topic_threshold):
     return rows, review_topics
 
 
-def build_improvement_summary(topic_rows):
-    enough_data = [
-        row
-        for row in topic_rows
-        if row["topic"] != OTHER_TOPIC and row["mentions"] >= 3
-    ]
-    if not enough_data:
-        return (
-            "Topic trends will appear when at least three review sentences "
-            "are assigned to a topic."
+def build_improvement_summary(reviews, topic_threshold):
+    complaint_segments = []
+    for review_index, review in enumerate(reviews):
+        if review["label"] not in {"NEGATIVE", "MIXED"}:
+            continue
+        for segment in review["segments"]:
+            if segment["label"] == "NEGATIVE":
+                complaint_segments.append(
+                    {
+                        "review_index": review_index,
+                        "review_label": review["label"],
+                        "text": segment["text"],
+                        "confidence": float(segment["confidence"]),
+                    }
+                )
+
+    total_reviews = len(reviews)
+    if not complaint_segments:
+        return {
+            "has_complaints": False,
+            "total_reviews": total_reviews,
+        }
+
+    unique_segments = tuple(
+        dict.fromkeys(segment["text"] for segment in complaint_segments)
+    )
+    segment_embeddings = embed_sentence_batch(unique_segments)
+    embedding_by_text = {
+        text: segment_embeddings[index]
+        for index, text in enumerate(unique_segments)
+    }
+    topic_assignments = assign_topics(
+        np.asarray(
+            [embedding_by_text[segment["text"]] for segment in complaint_segments],
+            dtype=np.float32,
+        ),
+        get_topic_embeddings(),
+        topic_threshold,
+    )
+
+    topics = {}
+    for segment, (topic, _) in zip(complaint_segments, topic_assignments):
+        topic_data = topics.setdefault(
+            topic,
+            {
+                "topic": topic,
+                "count": 0,
+                "negative_review_complaints": 0,
+                "mixed_review_complaints": 0,
+                "review_indices": set(),
+                "quotes": [],
+            },
+        )
+        topic_data["count"] += 1
+        topic_data["review_indices"].add(segment["review_index"])
+        if segment["review_label"] == "NEGATIVE":
+            topic_data["negative_review_complaints"] += 1
+        else:
+            topic_data["mixed_review_complaints"] += 1
+        topic_data["quotes"].append(
+            {
+                "text": segment["text"],
+                "confidence": segment["confidence"],
+            }
         )
 
-    lagging = sorted(
-        (row for row in enough_data if row["status"] == "Lagging"),
-        key=lambda row: (row["negative_share"], row["mentions"]),
-        reverse=True,
+    complaint_count = len(complaint_segments)
+    complaint_review_count = len(
+        {segment["review_index"] for segment in complaint_segments}
     )
-    strengths = sorted(
-        (row for row in enough_data if row["status"] == "Strength"),
-        key=lambda row: (row["positive_share"], row["mentions"]),
-        reverse=True,
+    ranked_topics = sorted(
+        topics.values(),
+        key=lambda item: (-item["count"], item["topic"]),
     )
-    if lagging:
-        lead = lagging[0]
-        summary = (
-            f"Prioritize {lead['topic']}: {lead['negative']} of "
-            f"{lead['mentions']} assigned mentions were negative."
+    for topic in ranked_topics:
+        topic["share"] = topic["count"] / complaint_count
+        topic["priority"] = (
+            "High"
+            if topic["share"] >= 0.30
+            else "Medium"
+            if topic["share"] >= 0.15
+            else "Low"
         )
-    else:
-        summary = "No topic has more negative than positive assigned mentions."
-    if strengths:
-        lead = strengths[0]
-        summary += (
-            f" {lead['topic']} is the strongest area, with "
-            f"{lead['positive']} of {lead['mentions']} assigned mentions positive."
+        topic["quotes"].sort(
+            key=lambda quote: quote["confidence"],
+            reverse=True,
         )
-    return summary
+
+    biggest_topic = ranked_topics[0]
+    review_share = (
+        complaint_review_count / total_reviews if total_reviews else 0.0
+    )
+    headline = (
+        f"{complaint_review_count} of {total_reviews} reviews "
+        f"({review_share:.0%}) contain complaints. The biggest problem area is "
+        f"{biggest_topic['topic']} ({biggest_topic['count']} complaints)."
+    )
+    action_items = [
+        (
+            f"{index}. {topic['topic']}: {topic['count']} of "
+            f"{complaint_count} complaints. Review the comments above and "
+            "investigate the issues patients reported."
+        )
+        for index, topic in enumerate(ranked_topics, start=1)
+    ]
+
+    report_lines = [
+        headline,
+        "",
+        "Where to improve",
+    ]
+    for topic in ranked_topics:
+        report_lines.extend(
+            [
+                (
+                    f"{topic['topic']}: {topic['count']} of {complaint_count} "
+                    f"complaints ({topic['share']:.0%}); priority: "
+                    f"{topic['priority']}."
+                ),
+                (
+                    f"From negative reviews: {topic['negative_review_complaints']}; "
+                    "from negative parts of mixed reviews: "
+                    f"{topic['mixed_review_complaints']}."
+                ),
+            ]
+        )
+        report_lines.extend(
+            f'  "{quote["text"]}"'
+            for quote in topic["quotes"][:3]
+        )
+    report_lines.extend(["", "What to improve first", *action_items])
+
+    return {
+        "has_complaints": True,
+        "total_reviews": total_reviews,
+        "complaint_count": complaint_count,
+        "complaint_review_count": complaint_review_count,
+        "headline": headline,
+        "topics": ranked_topics,
+        "action_items": action_items,
+        "report_text": "\n".join(report_lines),
+    }
+
+
+def render_improvement_summary(summary):
+    if not summary["has_complaints"]:
+        st.markdown(
+            '<div class="empty-state">No complaints found in these reviews.</div>',
+            unsafe_allow_html=True,
+        )
+        return
+
+    ranked_topics = summary["topics"]
+    major_topics = [topic for topic in ranked_topics if topic["count"] >= 2]
+    minor_topics = [topic for topic in ranked_topics if topic["count"] < 2]
+    with st.container(border=True):
+        st.markdown(
+            f'<div class="summary-hero">{html.escape(summary["headline"])}</div>',
+            unsafe_allow_html=True,
+        )
+        st.markdown("#### Where to improve")
+        for topic in major_topics:
+            share_percent = topic["share"] * 100
+            quote_html = "".join(
+                f'<li><blockquote>{html.escape(quote["text"])}</blockquote></li>'
+                for quote in topic["quotes"][:3]
+            )
+            st.markdown(
+                f"""
+                <div class="improvement-topic-card">
+                  <div class="improvement-topic-heading">
+                    <strong>{html.escape(topic["topic"])}</strong>
+                    <span class="priority-badge {topic["priority"].lower()}">
+                      {topic["priority"]} priority
+                    </span>
+                  </div>
+                  <div>{topic["count"]} of {summary["complaint_count"]} complaints,
+                    {share_percent:.0f}%</div>
+                  <div class="complaint-share-track">
+                    <div class="complaint-share-fill" style="width:{share_percent:.2f}%"></div>
+                  </div>
+                  <div class="improvement-source-counts">
+                    {topic["negative_review_complaints"]} from negative reviews ·
+                    {topic["mixed_review_complaints"]} from negative parts of mixed reviews
+                  </div>
+                  <ul class="improvement-quotes">{quote_html}</ul>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+        if minor_topics:
+            with st.expander("Minor issues", expanded=False):
+                for topic in minor_topics:
+                    st.markdown(
+                        f"- {html.escape(topic['topic'])}: {topic['count']} of "
+                        f"{summary['complaint_count']} complaints "
+                        f"({topic['share']:.0%}, {topic['priority']} priority)"
+                    )
+
+        st.markdown("#### What to improve first")
+        st.markdown(
+            "<ol class=\"improvement-actions\">"
+            + "".join(
+                f"<li>{html.escape(action.split('. ', 1)[1])}</li>"
+                for action in summary["action_items"]
+            )
+            + "</ol>",
+            unsafe_allow_html=True,
+        )
+        st.caption("Counts come from the review text. Read the example comments before acting.")
+        if summary["total_reviews"] < 5:
+            st.caption("Few reviews were analysed, so treat this as a rough guide.")
+        st.download_button(
+            "Download improvement report (.txt)",
+            data=summary["report_text"],
+            file_name="improvement-report.txt",
+            mime="text/plain",
+            key="download_improvement_report",
+        )
 
 
 @st.cache_data(show_spinner=False)
@@ -794,6 +977,34 @@ st.markdown(
         margin: .25rem 0 1rem; padding: 1rem 1.1rem; border-left: 5px solid #34734A;
         border-radius: 12px; background: #E8F2EA; color: #292929; font-size: 1.05rem; line-height: 1.65;
     }
+    .improvement-topic-card {
+        margin: .75rem 0; padding: 1rem; border: 1px solid #E8F2EA;
+        border-left: 5px solid #702B3A; border-radius: 12px; background: #FFFFFF;
+        color: #292929; line-height: 1.55;
+    }
+    .improvement-topic-heading {
+        display: flex; align-items: center; justify-content: space-between;
+        gap: .75rem; margin-bottom: .35rem; color: #4B1F2A; font-size: 1.05rem;
+    }
+    .priority-badge {
+        padding: .18rem .55rem; border-radius: 999px;
+        font-size: .75rem; font-weight: 750; white-space: nowrap;
+    }
+    .priority-badge.high { background: #702B3A; color: #FFFFFF; }
+    .priority-badge.medium { background: #4B1F2A; color: #FFFFFF; }
+    .priority-badge.low { background: #E8F2EA; color: #292929; }
+    .complaint-share-track {
+        height: 8px; overflow: hidden; margin: .55rem 0;
+        border-radius: 999px; background: #FAF9F6;
+    }
+    .complaint-share-fill { height: 100%; background: #702B3A; }
+    .improvement-source-counts { color: #292929; font-size: .86rem; }
+    .improvement-quotes { margin: .5rem 0 0; padding-left: 1.15rem; }
+    .improvement-quotes blockquote {
+        margin: .3rem 0; padding: .45rem .7rem; border-left: 3px solid #702B3A;
+        border-radius: 0 8px 8px 0; background: #FAF9F6; overflow-wrap: anywhere;
+    }
+    .improvement-actions { padding-left: 1.4rem; line-height: 1.7; }
     .topic-status, .result-chip {
         display: inline-block; padding: .22rem .58rem; border-radius: 999px;
         font-size: .78rem; font-weight: 700; white-space: nowrap;
@@ -1007,12 +1218,6 @@ with batch_tab:
             if topic_chart is not None:
                 st.altair_chart(topic_chart, width="stretch")
 
-        st.markdown('<div class="section-title">Improvement Summary</div>', unsafe_allow_html=True)
-        st.markdown(
-            f'<div class="summary-hero">{html.escape(build_improvement_summary(topic_rows))}</div>',
-            unsafe_allow_html=True,
-        )
-
         st.markdown('<div class="section-title">Review results</div>', unsafe_allow_html=True)
         result_filter = st.selectbox(
             "Filter results",
@@ -1047,6 +1252,9 @@ with batch_tab:
             f"<tbody>{''.join(table_rows)}</tbody></table></div>",
             unsafe_allow_html=True,
         )
+        st.markdown('<div class="section-title">Improvement Summary</div>', unsafe_allow_html=True)
+        improvement_summary = build_improvement_summary(reviews, topic_threshold)
+        render_improvement_summary(improvement_summary)
     else:
         st.markdown(
             '<div class="empty-state">Paste reviews above or load sample reviews to begin.</div>',
@@ -1056,10 +1264,9 @@ with batch_tab:
 with single_tab:
     st.markdown('<div class="section-title">Analyse one review</div>', unsafe_allow_html=True)
     with st.form("single_review_form", clear_on_submit=False):
-        single_text = st.text_area(
+        single_text = st.text_input(
             "Patient review",
-            placeholder="Enter a hospital review...",
-            height=130,
+            placeholder="Type or paste one review on a single line...",
             key="single_review_text",
         )
         analyse_single = st.form_submit_button(
